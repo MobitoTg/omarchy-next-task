@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "mbito.next-task",
   "name": "Next Task",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "author": "mbito",
   "description": "Keeps your most important task on the bar until it's done.",
   "license": "MIT",
