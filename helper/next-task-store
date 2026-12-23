@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""next-task-store: the only code that touches tasks.json for the Next Task plugin.
+
+Called by Service.qml once per operation, with an argv array (no shell) and the document on stdin
+for `write`, so task text never appears in a command line.
+
+    next-task-store read   [--dir D] [--deadline S]
+    next-task-store write  [--dir D] [--deadline S] [--replace-bad]     (document on stdin)
+    next-task-store backup [--dir D] [--deadline S]
+
+Always prints exactly one JSON object on stdout and exits 0 when "ok" is true:
+    read   -> {"ok":true,"missing":true} | {"ok":true,"text":"<file contents>"}
+    write  -> {"ok":true}
+    backup -> {"ok":true,"backedUp":false} | {"ok":true,"backedUp":true,"name":"tasks.json.bad-..."}
+    error  -> {"ok":false,"error":"<code>"[,"reason":"<why>"]}
+Error codes: usage timeout internal bad-dir symlink not-regular not-owner too-big bad-encoding
+bad-document refuse-overwrite io.
+
+It never overwrites a file it cannot vouch for: an unparseable or invalid tasks.json is only
+replaced with --replace-bad (after the caller made a backup), and a file written by a newer
+schema is never replaced.
+"""
+import errno
+import json
+import os
+import re
+import secrets
+import signal
+import stat
+import sys
+import time
+
+SCHEMA_VERSION = 1                     # keep equal to Model.js
+DIR_NAME = "mbito.next-task"
+FILE = "tasks.json"
+CAP = 1 << 20                          # read and stdin cap: 1 MiB
+OUT_CAP = 3 * CAP + 4096               # stdout cap: as ASCII, no valid document grows past 3x
+DEADLINE_MAX = 3.0
+BACKUP_MAX_FILES = 5
+BACKUP_MAX_BYTES = 5 << 20
+TMP_MAX_AGE = 60                       # seconds before a leftover temp file is swept
+
+TMP_RE = re.compile(r"^\.tasks\.json\.\d+\.[0-9a-f]{8}\.tmp$")
+BAK_RE = re.compile(r"^tasks\.json\.bad-\d{8}T\d{6}-[0-9a-f]{4}$")
+
+OPEN_FLAGS = os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+
+
+class Fail(Exception):
+    def __init__(self, error, reason=None):
+        Exception.__init__(self, error)
+        self.error = error
+        self.reason = reason
+
+
+class Timeout(BaseException):
+    """BaseException so no `except Exception` below can swallow it."""
+
+
+def _on_alarm(signum, frame):
+    raise Timeout()
+
+
+# ----------------------------------------------------------------------------- directory
+
+def data_dir():
+    base = os.environ.get("XDG_DATA_HOME")
+    if not base or not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, DIR_NAME)
+
+
+def open_dir(path, create):
+    """An fd for the data directory, or None when it is missing and `create` is false.
+    The directory itself must be a real directory (no symlink), ours, and not writable by others;
+    every later operation goes through this fd, so nothing is resolved by path again."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | OPEN_FLAGS
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if not create:
+            return None
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        fd = os.open(path, flags)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise Fail("bad-dir", "not-a-directory")
+        raise
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or (st.st_mode & 0o022):
+        os.close(fd)
+        raise Fail("bad-dir", "owner-or-mode")
+    return fd
+
+
+# ----------------------------------------------------------------------------- reading
+
+def read_capped(fd, limit):
+    """At most `limit` bytes; the caller asks for CAP + 1 to learn whether the file is too big."""
+    chunks, left = [], limit
+    while left > 0:
+        b = os.read(fd, min(65536, left))
+        if not b:
+            break
+        chunks.append(b)
+        left -= len(b)
+    return b"".join(chunks)
+
+
+def open_file(dfd, name):
+    """(fd, stat) of a regular file of ours, or (None, None) when missing. Never follows a symlink
+    and never blocks (a FIFO opens at once and is then refused)."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | OPEN_FLAGS, dir_fd=dfd)
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise Fail("symlink")
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Fail("not-regular")
+        if st.st_uid != os.geteuid():
+            raise Fail("not-owner")
+        if st.st_size > CAP:
+            raise Fail("too-big")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def read_file_bytes(dfd, name):
+    fd, _ = open_file(dfd, name)
+    if fd is None:
+        return None
+    try:
+        data = read_capped(fd, CAP + 1)
+    finally:
+        os.close(fd)
+    if len(data) > CAP:                # grew while we read, or lied about its size
+        raise Fail("too-big")
+    return data
+
+
+def op_read(dfd):
+    if dfd is None:
+        return {"ok": True, "missing": True}
+    data = read_file_bytes(dfd, FILE)
+    if data is None:
+        return {"ok": True, "missing": True}
+    try:
+        return {"ok": True, "text": data.decode("utf-8")}
+    except UnicodeDecodeError:
+        raise Fail("bad-encoding")
+
+
+# ----------------------------------------------------------------------------- writing
+
+def _no_constant(name):
+    raise ValueError(name)
+
+
+def parse_doc(data):
+    """The parsed document, or raises ValueError/UnicodeDecodeError when it is not a JSON object
+    carrying an integer schemaVersion >= 1 (NaN and Infinity are not JSON)."""
+    doc = json.loads(data.decode("utf-8"), parse_constant=_no_constant)
+    v = doc.get("schemaVersion") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict) or isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise ValueError("schemaVersion")
+    return doc
+
+
+def sweep_temp(dfd):
+    now = time.time()
+    for name in os.listdir(dfd):
+        if not TMP_RE.match(name):
+            continue
+        try:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and now - st.st_mtime > TMP_MAX_AGE:
+                os.unlink(name, dir_fd=dfd)
+        except OSError:
+            pass
+
+
+def check_existing(dfd, replace_bad):
+    """Refuse to replace a tasks.json we cannot vouch for."""
+    try:
+        st = os.stat(FILE, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return                          # the link itself is replaced; its target is never touched
+    try:
+        data = read_file_bytes(dfd, FILE)
+    except Fail as e:
+        if e.error == "too-big":        # cannot be read, so cannot be backed up: never destroyed
+            raise Fail("refuse-overwrite", "too-big")
+        raise
+    if data is None:
+        return
+    try:
+        doc = parse_doc(data)
+    except (ValueError, RecursionError):      # UnicodeDecodeError is a ValueError
+        if replace_bad:
+            return
+        raise Fail("refuse-overwrite", "unreadable")
+    if doc["schemaVersion"] > SCHEMA_VERSION:
+        raise Fail("refuse-overwrite", "newer")
+
+
+def op_write(dfd, replace_bad):
+    data = read_capped(0, CAP + 1)
+    if len(data) > CAP:
+        raise Fail("too-big")
+    try:
+        doc = parse_doc(data)
+    except (ValueError, RecursionError):
+        raise Fail("bad-document")
+    if doc["schemaVersion"] > SCHEMA_VERSION:
+        raise Fail("bad-document", "newer")
+
+    check_existing(dfd, replace_bad)
+
+    tmp = ".tasks.json.%d.%s.tmp" % (os.getpid(), secrets.token_hex(4))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | OPEN_FLAGS, 0o600, dir_fd=dfd)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, FILE, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+    os.fsync(dfd)
+    try:
+        sweep_temp(dfd)
+    except OSError:
+        pass
+    return {"ok": True}
+
+
+# ----------------------------------------------------------------------------- backup
+
+def prune_backups(dfd, keep):
+    items = []
+    for name in os.listdir(dfd):
+        if not BAK_RE.match(name):
+            continue
+        try:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+            items.append((name, st.st_size))
+    items.sort()                        # the timestamp leads the name, so this is oldest first
+    total = sum(s for _, s in items)
+    while items and (len(items) > BACKUP_MAX_FILES or total > BACKUP_MAX_BYTES):
+        name, size = items[0]
+        if name == keep:                # never delete the copy just made
+            break
+        try:
+            os.unlink(name, dir_fd=dfd)
+        except OSError:
+            pass
+        items.pop(0)
+        total -= size
+
+
+def identical_backup(dfd, data):
+    """The name of a backup that already holds exactly these bytes, or None. Without this, the same
+    broken file loaded five times would push five older, different backups out."""
+    for name in sorted(os.listdir(dfd), reverse=True):
+        if not BAK_RE.match(name):
+            continue
+        try:
+            if os.stat(name, dir_fd=dfd, follow_symlinks=False).st_size == len(data) \
+                    and read_file_bytes(dfd, name) == data:
+                return name
+        except (Fail, OSError):         # a link, a directory, someone else's: not a copy of ours
+            continue
+    return None
+
+
+def op_backup(dfd):
+    if dfd is None:
+        return {"ok": True, "backedUp": False}
+    data = read_file_bytes(dfd, FILE)   # raw bytes: an undecodable file must still be kept
+    if data is None:
+        return {"ok": True, "backedUp": False}
+    name = identical_backup(dfd, data)
+    if name is not None:
+        return {"ok": True, "backedUp": True, "name": name}
+    for _ in range(8):
+        name = "tasks.json.bad-%s-%s" % (time.strftime("%Y%m%dT%H%M%S", time.gmtime()), secrets.token_hex(2))
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | OPEN_FLAGS, 0o600, dir_fd=dfd)
+        except FileExistsError:
+            continue
+        try:
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except BaseException:
+            try:
+                os.unlink(name, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+        os.fsync(dfd)
+        prune_backups(dfd, name)
+        return {"ok": True, "backedUp": True, "name": name}
+    raise Fail("io", "backup-name")
+
+
+# ----------------------------------------------------------------------------- entry
+
+def parse_args(argv):
+    if not argv or argv[0] not in ("read", "write", "backup"):
+        raise Fail("usage")
+    opts = {"cmd": argv[0], "dir": None, "deadline": DEADLINE_MAX, "replace_bad": False}
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--replace-bad" and opts["cmd"] == "write":
+            opts["replace_bad"] = True
+        elif a in ("--dir", "--deadline") and i + 1 < len(argv):
+            i += 1
+            if a == "--dir":
+                opts["dir"] = argv[i]
+            else:
+                try:
+                    d = float(argv[i])
+                except ValueError:
+                    raise Fail("usage")
+                if not (d > 0):
+                    raise Fail("usage")
+                opts["deadline"] = min(d, DEADLINE_MAX)
+        else:
+            raise Fail("usage")
+        i += 1
+    return opts
+
+
+def run(argv):
+    """-> envelope dict. Never raises."""
+    try:
+        opts = parse_args(argv)
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, opts["deadline"])
+        dfd = None
+        try:
+            path = opts["dir"] or data_dir()
+            dfd = open_dir(path, create=(opts["cmd"] == "write"))
+            if opts["cmd"] == "read":
+                return op_read(dfd)
+            if opts["cmd"] == "backup":
+                return op_backup(dfd)
+            return op_write(dfd, opts["replace_bad"])
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            if dfd is not None:
+                os.close(dfd)
+    except Fail as e:
+        out = {"ok": False, "error": e.error}
+        if e.reason:
+            out["reason"] = e.reason
+        return out
+    except Timeout:
+        return {"ok": False, "error": "timeout"}
+    except OSError as e:
+        code = errno.errorcode.get(e.errno, "UNKNOWN") if e.errno else "UNKNOWN"
+        return {"ok": False, "error": "io", "reason": code}
+    except BaseException as e:          # class name only: never task text
+        return {"ok": False, "error": "internal", "reason": type(e).__name__}
+
+
+def main(argv=None):
+    env = run(sys.argv[1:] if argv is None else argv)
+    # ASCII, so Service.qml can take the output in pieces without cutting a character in two.
+    out = json.dumps(env, separators=(",", ":")).encode("ascii")
+    if len(out) > OUT_CAP:              # only control characters, which JSON doesn't allow, grow more
+        env = {"ok": False, "error": "too-big", "reason": "envelope"}
+        out = json.dumps(env, separators=(",", ":")).encode("utf-8")
+    try:
+        sys.stdout.buffer.write(out + b"\n")
+        sys.stdout.buffer.flush()
+    except OSError:
+        return 3
+    return 0 if env.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
